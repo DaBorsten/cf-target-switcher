@@ -45,8 +45,8 @@
         Write-Host "Downloading $asset ($version)..."
         $zip = Join-Path $tmp $asset
         $sums = Join-Path $tmp 'SHA256SUMS.txt'
-        Invoke-WebRequest "$base/$asset" -OutFile $zip -UseBasicParsing
-        Invoke-WebRequest "$base/SHA256SUMS.txt" -OutFile $sums -UseBasicParsing
+        Invoke-WebRequest "$base/$asset" -OutFile $zip -UseBasicParsing -TimeoutSec 60
+        Invoke-WebRequest "$base/SHA256SUMS.txt" -OutFile $sums -UseBasicParsing -TimeoutSec 60
 
         $line = Get-Content $sums | Where-Object { $_ -match "\s\*?$([regex]::Escape($asset))$" } | Select-Object -First 1
         if (-not $line) { throw "No checksum found for $asset" }
@@ -87,13 +87,32 @@
 
         Expand-Archive $zip -DestinationPath $tmp
         New-Item -ItemType Directory -Force $dir | Out-Null
-        Copy-Item (Join-Path $tmp "$bin-$target\$bin.exe") $dir -Force
+
+        # Copied next to the target and tried there first, so that a partial
+        # copy or a broken binary never takes the place of a working one.
+        $exe = Join-Path $dir "$bin.exe"
+        $new = Join-Path $dir "$bin.new.exe"
+        $old = "$exe.old"
+        try {
+            Copy-Item -LiteralPath (Join-Path $tmp "$bin-$target\$bin.exe") $new -Force
+            $installed = & $new --version
+            if ($LASTEXITCODE -ne 0) { throw "The downloaded $bin.exe does not run" }
+            # Windows does not let a running program be overwritten, only
+            # renamed. cf-ts removes the old one when it runs the next time.
+            if (Test-Path -LiteralPath $exe) { Move-Item -LiteralPath $exe $old -Force }
+            Move-Item -LiteralPath $new $exe
+        } finally {
+            # Also runs on Ctrl+C.
+            if (-not (Test-Path -LiteralPath $exe) -and (Test-Path -LiteralPath $old)) {
+                Move-Item -LiteralPath $old $exe
+            }
+            Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue
+        }
     } finally {
         Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
     }
 
-    $exe = Join-Path $dir "$bin.exe"
-    Write-Host "Installed $(& $exe --version) to $exe"
+    Write-Host "Installed $installed to $exe"
 
     $onPath = ($env:Path -split ';') | Where-Object { $_.TrimEnd('\') -eq $dir }
     if ($env:CF_TS_NO_MODIFY_PATH -eq '1') {

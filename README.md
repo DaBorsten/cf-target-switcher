@@ -172,11 +172,13 @@ The picker reads keys from the Windows console. mintty, the terminal Git Bash op
 
 ## Security
 
-`cf-ts` never sees your password and makes no network requests of its own. It only runs `cf curl` and `cf target`, plus `cf oauth-token` to check for a session when `cf curl` returns nothing, so authentication stays with the cf CLI. The token that prints is not used. From `config.json` it only uses the API endpoint and the names and GUIDs of the current org and space. The tokens in that file are neither stored, logged nor sent anywhere. The only file it writes is `cf-ts.json` with your favorites. Org and space names are passed to `cf` as plain arguments, never through a shell.
+`cf-ts` makes no network requests of its own. It only runs `cf curl` and `cf target`, plus `cf oauth-token` to check for a session when `cf curl` returns nothing, so authentication stays with the cf CLI. To log you in, it asks for a one-time passcode, or for your password with `--password`, and hands it to `cf login` on its standard input or to `cf auth` in that process's environment (`CF_PASSWORD`), never as an argument. Neither is stored. The token `cf oauth-token` prints is not used. From `config.json` it only uses the API endpoint and the names and GUIDs of the current org and space. The tokens in that file are neither stored, logged nor sent anywhere. The only files it writes are `cf-ts.json` with your favorites and an empty `cf-ts.lock` next to it, which keeps two `cf-ts` from changing them at the same time. Org and space names are passed to `cf` as plain arguments, never through a shell.
 
-The one exception to "no network requests" is `cf-ts update`, and only when you run it: it asks `curl` for the latest release on GitHub and, if that is newer, downloads and runs that release's install script, which checks the binary against the published SHA-256 checksum and, with a GitHub CLI that is logged in, its build provenance.
+The one exception to "no network requests" is `cf-ts update`, and only when you run it: it asks `curl` for the latest release on GitHub and, if that is newer, runs the install script built into `cf-ts`, which downloads the release and, before running anything of it, checks it against the published SHA-256 checksum and, with a GitHub CLI that is logged in, its build provenance.
 
 ## Releasing
+
+`cf-ts update` installs a release with the install script of the version it updates from. Keep the names and layout of the archives and `SHA256SUMS.txt` as they are, or older versions can no longer update themselves.
 
 1. Bump `version` in `Cargo.toml` and run `cargo build` so `Cargo.lock` is updated.
 2. Commit, then tag and push:

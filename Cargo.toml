@@ -2,6 +2,7 @@
 name = "cf-ts"
 version = "0.2.2"
 edition = "2021"
+rust-version = "1.89" # File::lock
 description = "Interactively switch Cloud Foundry org and space"
 license = "MIT"
 repository = "https://github.com/DaBorsten/cf-target-switcher"

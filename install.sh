@@ -15,8 +15,10 @@ REPO="DaBorsten/cf-target-switcher"
 BIN="cf-ts"
 
 say() { printf '%s\n' "$*"; }
-# HTTPS only, also across redirects.
-fetch() { curl --proto '=https' --tlsv1.2 -fsSL "$1" -o "$2"; }
+# HTTPS only, also across redirects. Gives up on a server that stops sending.
+fetch() {
+	curl --proto '=https' --tlsv1.2 --connect-timeout 15 --speed-limit 1 --speed-time 60 -fsSL "$1" -o "$2"
+}
 err() {
 	printf 'error: %s\n' "$*" >&2
 	exit 1

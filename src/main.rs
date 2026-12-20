@@ -11,14 +11,14 @@ use dialoguer::theme::{ColorfulTheme, Theme};
 use fuzzy_matcher::{skim::SkimMatcherV2, FuzzyMatcher};
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap};
-use std::io::{IsTerminal, Write};
-use std::path::PathBuf;
-use std::process::{exit, Command, Stdio};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::{IsTerminal, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{exit, Command, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const USAGE: &str = "\
 Interactively switch Cloud Foundry org and space.
@@ -188,10 +188,42 @@ fn save_favorites(favorites: &mut AllFavorites) -> Result<()> {
     }
     // Written next to the file and then renamed over it: cut short, a write
     // straight to the file would leave half of one behind.
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(favorites)? + "\n")
-        .and_then(|_| std::fs::rename(&tmp, &path))
-        .with_context(|| format!("failed to write {}", path.display()))
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let json = serde_json::to_string_pretty(favorites)? + "\n";
+    let _ = std::fs::remove_file(&tmp);
+    // `create_new` never writes through a symlink that is already there.
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut file| file.write_all(json.as_bytes()))
+        .and_then(|_| std::fs::rename(&tmp, &path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written.with_context(|| format!("failed to write {}", path.display()))
+}
+
+/// Keeps other cf-ts from changing the favorites until the file returned is
+/// dropped. It is a file of its own, as the favorites file gets replaced.
+fn lock_favorites() -> Result<std::fs::File> {
+    let path = favorites_path()
+        .context("cannot find your home directory")?
+        .with_extension("lock");
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    // Not just to append: Windows gives no lock on a file opened for that.
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("failed to open {}", path.display()))?;
+    // Some network file systems have no locks. Changes made at the same
+    // moment can get lost there, but the file stays whole.
+    let _ = lock.lock();
+    Ok(lock)
 }
 
 /// Applies `edit` to the favorites of the API endpoint `api` and saves them.
@@ -202,9 +234,9 @@ fn edit_favorites(
 ) -> Result<()> {
     // Read again first: another cf-ts may have saved changes of its own
     // since, and they would be lost by writing what was read at the start.
-    if let Ok(fresh) = read_favorites() {
-        *all = fresh;
-    }
+    // A file that cannot be read by now is an error, not to be overwritten.
+    let _lock = lock_favorites()?;
+    *all = read_favorites()?;
     edit(all.entry(api.to_string()).or_default());
     save_favorites(all)
 }
@@ -256,6 +288,93 @@ fn cf_error(msg: &str, other: impl FnOnce() -> String) -> anyhow::Error {
     }
 }
 
+/// How long a cf call with its output captured may take. cf itself waits
+/// without end for a server that accepts the connection but never answers.
+const CF_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// For `capture`, where nothing but the end of cf-ts stops the call.
+static NOT_CANCELLED: AtomicBool = AtomicBool::new(false);
+
+/// Set once cf-ts is about to end, for `capture` to stop its cf.
+static QUITTING: AtomicBool = AtomicBool::new(false);
+
+/// Read-locked by `capture` for as long as its cf runs.
+static RUNNING: RwLock<()> = RwLock::new(());
+
+/// Ends cf-ts from wherever it is, as Ctrl+C does. A cf still running is
+/// stopped first: it would outlive cf-ts and could write back an old target
+/// over one set by hand right after.
+fn quit() -> ! {
+    close_picker();
+    restore_terminal();
+    QUITTING.store(true, Ordering::SeqCst);
+    // Held until the end, so that no other cf is started either.
+    let _ended = RUNNING.write();
+    exit(130);
+}
+
+/// Runs cf with `input` as its stdin and returns its output. cf is killed
+/// when `cancel` is set, cf-ts ends or `timeout` is over. That does its
+/// config no harm: cf replaces the file as a whole.
+fn capture(
+    cmd: &mut Command,
+    input: &str,
+    cancel: &AtomicBool,
+    timeout: Duration,
+) -> Result<Output> {
+    let _running = RUNNING.read().unwrap_or_else(|e| e.into_inner());
+    let cancelled = || cancel.load(Ordering::SeqCst) || QUITTING.load(Ordering::SeqCst);
+    if cancelled() {
+        bail!("cancelled");
+    }
+    let mut cf = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("failed to start cf – is the cf CLI on your PATH?")?;
+    // Dropped right after, so cf never waits for more. A failed write means
+    // cf is gone already, and its output says why.
+    if let Some(mut stdin) = cf.stdin.take() {
+        let _ = stdin.write_all(input.as_bytes());
+    }
+    let (mut stdout, mut stderr) = (cf.stdout.take().unwrap(), cf.stderr.take().unwrap());
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let stderr = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            stderr.read_to_end(&mut buf).map(|_| buf)
+        });
+        let mut buf = Vec::new();
+        let stdout = stdout.read_to_end(&mut buf).map(|_| buf);
+        let _ = tx.send((stdout, stderr.join().unwrap()));
+    });
+
+    let deadline = Instant::now() + timeout;
+    let (stdout, stderr) = loop {
+        if let Ok(output) = rx.recv_timeout(Duration::from_millis(20)) {
+            break output;
+        }
+        let cancelled = cancelled();
+        if cancelled || Instant::now() >= deadline {
+            let _ = cf.kill();
+            // shortcut: if `cf` is a wrapper, the real one can outlive it and
+            // gets 2 s to end; kill the process tree if that is not enough.
+            let _ = rx.recv_timeout(Duration::from_secs(2));
+            let _ = cf.wait();
+            match cancelled {
+                true => bail!("cancelled"),
+                false => bail!("cf did not finish within {} seconds", timeout.as_secs()),
+            }
+        }
+    };
+    Ok(Output {
+        status: cf.wait()?,
+        stdout: stdout?,
+        stderr: stderr?,
+    })
+}
+
 /// stdout and stderr of a cf call, without cf's bare "FAILED" line.
 fn combined_output(out: &std::process::Output) -> String {
     [
@@ -303,10 +422,12 @@ fn login_failure(msg: &str) -> String {
 
 /// Fails with a login hint if cf has no usable token.
 fn check_login() -> Result<()> {
-    let out = Command::new("cf")
-        .arg("oauth-token")
-        .output()
-        .context("failed to start cf – is the cf CLI on your PATH?")?;
+    let out = capture(
+        Command::new("cf").arg("oauth-token"),
+        "",
+        &NOT_CANCELLED,
+        CF_TIMEOUT,
+    )?;
     if !out.status.success() {
         let msg = combined_output(&out);
         let reason = match login_hint(&msg) {
@@ -389,20 +510,13 @@ fn login(
             let passcode = dialoguer::Password::with_theme(&theme)
                 .with_prompt("Temporary Authentication Code")
                 .interact()?;
-            let mut cf = Command::new("cf")
-                .args(["login", "--sso"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .context("failed to start cf – is the cf CLI on your PATH?")?;
             // Through stdin: arguments are visible to other processes.
-            // Dropped right after, so cf never waits for more. A failed
-            // write means cf is gone already, and its output says why.
-            if let Some(mut stdin) = cf.stdin.take() {
-                let _ = stdin.write_all(format!("{}\n\n\n", passcode.trim()).as_bytes());
-            }
-            let out = cf.wait_with_output()?;
+            let out = capture(
+                Command::new("cf").args(["login", "--sso"]),
+                &format!("{}\n\n\n", passcode.trim()),
+                &NOT_CANCELLED,
+                CF_TIMEOUT,
+            )?;
             // cf may exit non-zero over the unanswered questions although
             // the login itself worked.
             if out.status.success() || check_login().is_ok() {
@@ -431,12 +545,15 @@ fn login(
             .interact()?;
 
         // Through the environment: arguments are visible to other processes.
-        let out = Command::new("cf")
-            .arg("auth")
-            .env("CF_USERNAME", email)
-            .env("CF_PASSWORD", password)
-            .output()
-            .context("failed to start cf – is the cf CLI on your PATH?")?;
+        let out = capture(
+            Command::new("cf")
+                .arg("auth")
+                .env("CF_USERNAME", email)
+                .env("CF_PASSWORD", password),
+            "",
+            &NOT_CANCELLED,
+            CF_TIMEOUT,
+        )?;
         if out.status.success() {
             eprintln!();
             return Ok(());
@@ -450,11 +567,14 @@ fn login(
     unreachable!()
 }
 
-fn cf_curl(path: &str) -> Result<Page> {
-    let out = Command::new("cf")
-        .args(["curl", path])
-        .output()
-        .context("failed to start cf – is the cf CLI on your PATH?")?;
+fn cf_curl(path: &str, cancel: &AtomicBool) -> Result<Page> {
+    let out = capture(
+        Command::new("cf").args(["curl", path]),
+        "",
+        cancel,
+        CF_TIMEOUT,
+    )
+    .with_context(|| format!("cf curl {path} failed"))?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let msg = combined_output(&out);
     if !out.status.success() {
@@ -484,11 +604,16 @@ fn cf_curl(path: &str) -> Result<Page> {
 }
 
 /// Fetches all pages of a v3 list endpoint.
-fn list_all(first: &str) -> Result<Vec<Resource>> {
+fn list_all(first: &str, cancel: &AtomicBool) -> Result<Vec<Resource>> {
     let mut items = Vec::new();
+    let mut seen = HashSet::new();
     let mut next = Some(first.to_string());
     while let Some(path) = next {
-        let page = cf_curl(&path)?;
+        // Pages that link back to an earlier one would never end.
+        if !seen.insert(path.clone()) {
+            bail!("the API lists the page {path} twice");
+        }
+        let page = cf_curl(&path, cancel)?;
         items.extend(page.resources);
         // `next.href` is a full URL, cf curl only needs the path.
         next = page.pagination.next.map(|l| match l.href.find("/v3/") {
@@ -650,8 +775,7 @@ fn read_key(term: &Term) -> Result<Option<KeyEvent>> {
         match event::read()? {
             // In raw mode Ctrl+C is a key like any other.
             Event::Key(key) if ctrl(&key) && key.code == KeyCode::Char('c') => {
-                close_picker();
-                exit(130);
+                quit();
             }
             Event::Key(key) if key.kind != KeyEventKind::Release => return Ok(Some(key)),
             Event::Resize(..) => return Ok(None),
@@ -1172,18 +1296,23 @@ fn pick_space(
     }
 }
 
-fn list_spaces(org_guid: &str) -> Result<Vec<Resource>> {
-    list_all(&format!(
-        "/v3/spaces?organization_guids={org_guid}&order_by=name&per_page=5000"
-    ))
+fn list_spaces(org_guid: &str, cancel: &AtomicBool) -> Result<Vec<Resource>> {
+    let path = format!("/v3/spaces?organization_guids={org_guid}&order_by=name&per_page=5000");
+    list_all(&path, cancel)
+}
+
+/// The spaces of an org being fetched while the org picker is open.
+struct Ahead {
+    org_guid: String,
+    cancel: Arc<AtomicBool>,
+    fetch: JoinHandle<Result<Vec<Resource>>>,
 }
 
 /// The spaces of the orgs, by org GUID, as far as they were asked for.
 #[derive(Default)]
 struct Spaces {
     fetched: HashMap<String, Vec<Resource>>,
-    /// Those of one org, being fetched while the org picker is open.
-    ahead: Option<(String, JoinHandle<Result<Vec<Resource>>>)>,
+    ahead: Option<Ahead>,
 }
 
 impl Spaces {
@@ -1191,35 +1320,45 @@ impl Spaces {
     /// that they are there by the time it is.
     fn fetch_ahead(&mut self, org_guid: &str) {
         let guid = org_guid.to_string();
-        let fetch = std::thread::spawn(move || list_spaces(&guid));
-        self.ahead = Some((org_guid.to_string(), fetch));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        self.ahead = Some(Ahead {
+            org_guid: org_guid.to_string(),
+            cancel,
+            fetch: std::thread::spawn(move || list_spaces(&guid, &flag)),
+        });
     }
 
-    /// Waits for what `fetch_ahead` started. Has to be done before cf is
-    /// run again: cf writes its config when it ends, and one that started
-    /// earlier would put back what the other changed, like the target.
-    fn settle(&mut self) {
-        if let Some((guid, fetch)) = self.ahead.take() {
+    /// Ends what `fetch_ahead` started: waits for it if it fetches the
+    /// spaces of the org `wanted`, stops it otherwise. Has to be done before
+    /// cf is run again: cf writes its config when it ends, and one that
+    /// started earlier would put back what the other changed, like the
+    /// target.
+    fn settle(&mut self, wanted: Option<&str>) {
+        if let Some(ahead) = self.ahead.take() {
+            if wanted != Some(&ahead.org_guid) {
+                ahead.cancel.store(true, Ordering::SeqCst);
+            }
             // Not worth an error if it failed: they are fetched again, and
             // that tells why, if the org is picked.
-            if let Ok(Ok(spaces)) = fetch.join() {
-                self.fetched.insert(guid, spaces);
+            if let Ok(Ok(spaces)) = ahead.fetch.join() {
+                self.fetched.insert(ahead.org_guid, spaces);
             }
         }
     }
 
     fn of(&mut self, org_guid: &str) -> Result<Vec<Resource>> {
-        self.settle();
+        self.settle(Some(org_guid));
         if let Some(spaces) = self.fetched.get(org_guid) {
             return Ok(spaces.clone());
         }
-        let spaces = list_spaces(org_guid)?;
+        let spaces = list_spaces(org_guid, &NOT_CANCELLED)?;
         self.fetched.insert(org_guid.to_string(), spaces.clone());
         Ok(spaces)
     }
 }
 
-/// However `run` ends (Esc, an error), a fetch still going on is waited for:
+/// However `run` ends (Esc, an error), a fetch still going on is stopped:
 /// its cf would otherwise outlive cf-ts and could write back an old target
 /// over one set by hand right after.
 impl Drop for Spaces {
@@ -1227,14 +1366,14 @@ impl Drop for Spaces {
         if self.ahead.is_some() {
             // Not with a picker on the screen that no longer takes keys.
             close_picker();
-            self.settle();
+            self.settle(None);
         }
     }
 }
 
 fn target(spaces: &mut Spaces, org: &str, space: Option<&str>) -> Result<i32> {
     finish_picker()?;
-    spaces.settle();
+    spaces.settle(None);
     let mut args = vec!["target", "-o", org];
     if let Some(space) = space {
         args.extend(["-s", space]);
@@ -1253,7 +1392,7 @@ fn run(password: bool) -> Result<i32> {
     let mut config = read_config();
     let mut all = load_favorites();
 
-    let mut orgs = match list_all(ORGS) {
+    let mut orgs = match list_all(ORGS, &NOT_CANCELLED) {
         // Without a session, log in right here instead of sending the user
         // off to do it, unless there is nobody to answer cf's questions.
         Err(e) if std::io::stdin().is_terminal() => {
@@ -1267,7 +1406,7 @@ fn run(password: bool) -> Result<i32> {
             } else {
                 config = fresh;
             }
-            list_all(ORGS)?
+            list_all(ORGS, &NOT_CANCELLED)?
         }
         orgs => orgs?,
     };
@@ -1347,6 +1486,10 @@ fn latest_tag() -> Result<String> {
             "--proto",
             "=https",
             "--tlsv1.2",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "60",
             "-fsSLI",
             "-w",
             "%{url_effective}",
@@ -1369,33 +1512,34 @@ fn latest_tag() -> Result<String> {
     }
 }
 
-/// The command that downloads the install script at `url` and runs it.
-#[cfg(not(windows))]
-fn installer(url: &str) -> Command {
-    let mut cmd = Command::new("sh");
-    // Not piped straight into sh: a failed download would count as success.
-    let script =
-        r#"script=$(curl --proto '=https' --tlsv1.2 -fsSL "$1") && printf '%s\n' "$script" | sh"#;
-    cmd.args(["-c", script, "sh", url]);
+/// The command that installs the release `tag` into `dir`. The install script
+/// is the one cf-ts was built with: nothing of the release is run before that
+/// script has verified it.
+fn installer(tag: &str, dir: &Path) -> Command {
+    #[cfg(not(windows))]
+    let mut cmd = {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", include_str!("../install.sh")]);
+        cmd
+    };
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut cmd = Command::new("powershell");
+        cmd.args(["-NoProfile", "-Command", "iex $env:CF_TS_INSTALL_SCRIPT"])
+            .env("CF_TS_INSTALL_SCRIPT", include_str!("../install.ps1"))
+            // Started from PowerShell 7, it would inherit that one's modules
+            // and not find its own, like the one with `Get-FileHash`.
+            .env_remove("PSModulePath");
+        cmd
+    };
+    cmd.env("CF_TS_VERSION", tag)
+        .env("CF_TS_INSTALL_DIR", dir)
+        .env("CF_TS_NO_MODIFY_PATH", "1");
     cmd
 }
 
-#[cfg(windows)]
-fn installer(url: &str) -> Command {
-    let mut cmd = Command::new("powershell");
-    cmd.args([
-        "-NoProfile",
-        "-Command",
-        "irm $env:CF_TS_INSTALL_SCRIPT | iex",
-    ])
-    .env("CF_TS_INSTALL_SCRIPT", url)
-    // Started from PowerShell 7, it would inherit that one's modules
-    // and not find its own, like the one with `Get-FileHash`.
-    .env_remove("PSModulePath");
-    cmd
-}
-
-/// Where `update` moves the running cf-ts out of the way on Windows.
+/// Where the install script moves the running cf-ts out of the way on
+/// Windows.
 fn old_exe() -> Option<PathBuf> {
     Some(std::env::current_exe().ok()?.with_extension("exe.old"))
 }
@@ -1417,32 +1561,12 @@ fn update() -> Result<i32> {
 
     let exe = std::env::current_exe().context("cannot find the cf-ts executable")?;
     let dir = exe.parent().context("cannot find the cf-ts directory")?;
-    // Windows does not let a running program be overwritten, only renamed.
-    // What is left behind is removed when cf-ts runs the next time.
-    let old = old_exe().context("cannot find the cf-ts executable")?;
-    if cfg!(windows) {
-        let _ = std::fs::remove_file(&old);
-        std::fs::rename(&exe, &old).with_context(|| format!("cannot replace {}", exe.display()))?;
-    }
-
-    // The install script of that release, told to put it where this one is.
-    let script = if cfg!(windows) {
-        "install.ps1"
-    } else {
-        "install.sh"
-    };
-    let url = format!("https://raw.githubusercontent.com/{REPO}/{tag}/{script}");
-    let status = installer(&url)
-        .env("CF_TS_VERSION", &tag)
-        .env("CF_TS_INSTALL_DIR", dir)
-        .env("CF_TS_NO_MODIFY_PATH", "1")
-        .status();
-    let installed = matches!(&status, Ok(status) if status.success());
-    if cfg!(windows) && !installed && !exe.exists() {
-        let _ = std::fs::rename(&old, &exe);
-    }
-    status.context("failed to start the installer")?;
-    if !installed {
+    // Replacing this one, and keeping it if anything fails, is up to the
+    // install script.
+    let status = installer(&tag, dir)
+        .status()
+        .context("failed to start the installer")?;
+    if !status.success() {
         bail!("update failed");
     }
     Ok(0)
@@ -1476,9 +1600,7 @@ fn main() {
     // a panic, whose message would also be lost on the alternate screen.
     save_terminal();
     let _ = ctrlc::set_handler(|| {
-        close_picker();
-        restore_terminal();
-        exit(130);
+        quit();
     });
     let panic_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -1895,7 +2017,8 @@ mod tests {
         assert!(std::fs::read_to_string(home.file("cf-ts.json"))
             .unwrap()
             .ends_with("}\n"));
-        assert!(!home.file("cf-ts.json.tmp").exists());
+        let files = std::fs::read_dir(home.file("")).unwrap();
+        assert_eq!(files.count(), 1);
     }
 
     #[test]
@@ -1931,23 +2054,28 @@ mod tests {
         assert_eq!(read_favorites().unwrap()["https://api"].orgs, expected);
     }
 
+    fn ahead(
+        org_guid: &str,
+        fetch: impl FnOnce() -> Result<Vec<Resource>> + Send + 'static,
+    ) -> Ahead {
+        Ahead {
+            org_guid: org_guid.to_string(),
+            cancel: Arc::default(),
+            fetch: std::thread::spawn(fetch),
+        }
+    }
+
     #[test]
     fn spaces_keep_what_was_fetched_ahead() {
         let mut spaces = Spaces::default();
-        spaces.ahead = Some((
-            "org-guid".to_string(),
-            std::thread::spawn(|| Ok(vec![resource("dev")])),
-        ));
+        spaces.ahead = Some(ahead("org-guid", || Ok(vec![resource("dev")])));
         // Taken from the fetch, without asking cf.
         assert_eq!(order(&spaces.of("org-guid").unwrap()), ["dev"]);
         assert!(spaces.ahead.is_none());
 
         // A failed fetch is not kept, so that the org is asked for again.
-        spaces.ahead = Some((
-            "other-guid".to_string(),
-            std::thread::spawn(|| bail!("cf curl failed")),
-        ));
-        spaces.settle();
+        spaces.ahead = Some(ahead("other-guid", || bail!("cf curl failed")));
+        spaces.settle(Some("other-guid"));
         assert!(!spaces.fetched.contains_key("other-guid"));
     }
 
@@ -1956,15 +2084,314 @@ mod tests {
         let done = std::sync::Arc::new(AtomicBool::new(false));
         let mut spaces = Spaces::default();
         let flag = done.clone();
-        spaces.ahead = Some((
-            "org-guid".to_string(),
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(100));
-                flag.store(true, Ordering::SeqCst);
-                Ok(Vec::new())
-            }),
-        ));
+        spaces.ahead = Some(ahead("org-guid", move || {
+            std::thread::sleep(Duration::from_millis(100));
+            flag.store(true, Ordering::SeqCst);
+            Ok(Vec::new())
+        }));
         drop(spaces);
         assert!(done.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn edit_favorites_loses_nothing_to_edits_at_the_same_time() {
+        let _home = TempCfHome::new("parallel");
+        std::thread::scope(|scope| {
+            for thread in 0..8 {
+                scope.spawn(move || {
+                    let mut all = AllFavorites::new();
+                    for n in 0..10 {
+                        edit_favorites(&mut all, "https://api", |f| {
+                            set_name(&mut f.orgs, &format!("org-{thread}-{n}"), "x".to_string())
+                        })
+                        .unwrap();
+                    }
+                });
+            }
+        });
+        assert_eq!(read_favorites().unwrap()["https://api"].orgs.len(), 80);
+    }
+
+    #[test]
+    fn edit_favorites_does_not_overwrite_an_invalid_file() {
+        let home = TempCfHome::new("edit-invalid");
+        let mut all = load_favorites();
+        std::fs::create_dir_all(home.file("")).unwrap();
+        std::fs::write(home.file("cf-ts.json"), "{ not json").unwrap();
+        assert!(edit_favorites(&mut all, "https://api", |_| ()).is_err());
+        let text = std::fs::read_to_string(home.file("cf-ts.json")).unwrap();
+        assert_eq!(text, "{ not json");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_favorites_does_not_write_through_a_symlink() {
+        let home = TempCfHome::new("symlink");
+        std::fs::create_dir_all(home.file("")).unwrap();
+        let victim = home.dir.join("victim");
+        std::fs::write(&victim, "precious").unwrap();
+        let pid = std::process::id();
+        for name in [
+            "cf-ts.json.tmp".to_string(),
+            format!("cf-ts.json.{pid}.tmp"),
+        ] {
+            std::os::unix::fs::symlink(&victim, home.file(&name)).unwrap();
+        }
+        let mut all = AllFavorites::new();
+        all.entry("https://api".to_string()).or_default().orgs = names(&[("org", "Mine")]);
+        save_favorites(&mut all).unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "precious");
+        assert!(read_favorites().unwrap().contains_key("https://api"));
+    }
+
+    /// Compiles `tests/fake-cf/cf.rs` and puts it on the PATH as `cf`, so
+    /// that the tests never run the real one. Call it with a `TempCfHome`.
+    fn fake_cf() -> &'static Path {
+        static FAKE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        FAKE.get_or_init(|| {
+            let dir = std::env::current_exe().unwrap().with_extension("fake-cf");
+            std::fs::create_dir_all(&dir).unwrap();
+            let cf = dir.join(format!("cf{}", std::env::consts::EXE_SUFFIX));
+            // Already there in the process that `quit_stops_cf` starts.
+            if std::env::var_os("CF_TS_TEST_QUIT").is_none() {
+                let rustc = std::env::var_os("RUSTC").unwrap_or("rustc".into());
+                let source = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-cf/cf.rs");
+                let mut cmd = Command::new(rustc);
+                cmd.args(["--edition=2021", source, "-o"]).arg(&cf);
+                assert!(cmd.status().unwrap().success());
+            }
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let dirs = std::iter::once(dir).chain(std::env::split_paths(&path));
+            std::env::set_var("PATH", std::env::join_paths(dirs).unwrap());
+            cf
+        })
+    }
+
+    /// Starts fetching from the fake cf's slow org and waits until it runs.
+    fn fetch_slow_org(home: &TempCfHome) -> Spaces {
+        let mut spaces = Spaces::default();
+        spaces.fetch_ahead("slow-org");
+        let start = Instant::now();
+        while !home.dir.join("started").exists() {
+            assert!(start.elapsed() < Duration::from_secs(30));
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        spaces
+    }
+
+    /// Whether the slow cf got to write its config, once it had the time to.
+    fn slow_org_wrote_config(home: &TempCfHome) -> bool {
+        std::thread::sleep(Duration::from_millis(2500));
+        home.dir.join("config-written").exists()
+    }
+
+    #[test]
+    fn list_all_follows_pages_but_not_in_circles() {
+        let _home = TempCfHome::new("pages");
+        fake_cf();
+        let items = list_all("/v3/page-1", &NOT_CANCELLED).unwrap();
+        assert_eq!(order(&items), ["a", "b"]);
+        let error = list_all("/v3/cycle-1", &NOT_CANCELLED).err().unwrap();
+        assert!(error.to_string().contains("/v3/cycle-1 twice"), "{error}");
+    }
+
+    #[test]
+    fn capture_gives_up_after_the_timeout() {
+        let _home = TempCfHome::new("timeout");
+        fake_cf();
+        let start = Instant::now();
+        let error = capture(
+            Command::new("cf").args(["curl", "/v3/hang"]),
+            "",
+            &NOT_CANCELLED,
+            Duration::from_millis(200),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("did not finish"), "{error}");
+        assert!(start.elapsed() < Duration::from_secs(30));
+    }
+
+    #[test]
+    fn failed_cf_login_shows_when_the_orgs_are_fetched() {
+        let _home = TempCfHome::new("login");
+        fake_cf();
+        // cf can fail over the org or space although the login worked.
+        cf_login(true, None).unwrap();
+        assert!(list_all("/v3/page-1", &NOT_CANCELLED).is_ok());
+        // If it did not work, that is an error all the same.
+        let error = list_all("/v3/logged-out", &NOT_CANCELLED).err().unwrap();
+        assert!(error.is::<NeedsLogin>());
+    }
+
+    #[test]
+    fn another_org_stops_the_fetch_ahead() {
+        let home = TempCfHome::new("other-org");
+        fake_cf();
+        let mut spaces = fetch_slow_org(&home);
+        assert_eq!(order(&spaces.of("other-org").unwrap()), ["dev"]);
+        assert!(!spaces.fetched.contains_key("slow-org"));
+        assert!(!slow_org_wrote_config(&home));
+    }
+
+    #[test]
+    fn the_same_org_waits_for_the_fetch_ahead() {
+        let home = TempCfHome::new("same-org");
+        fake_cf();
+        let mut spaces = fetch_slow_org(&home);
+        assert_eq!(order(&spaces.of("slow-org").unwrap()), ["slow"]);
+    }
+
+    /// `quit` ends the process, so this runs itself again in one of its own.
+    #[test]
+    fn quit_stops_cf() {
+        const NAME: &str = "tests::quit_stops_cf";
+        let home = TempCfHome::new("quit");
+        fake_cf();
+        if std::env::var_os("CF_TS_TEST_QUIT").is_some() {
+            let _spaces = fetch_slow_org(&home);
+            quit();
+        }
+        drop(home); // not needed here, other tests can go on meanwhile
+        let mut quitting = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME])
+            .env("CF_TS_TEST_QUIT", "1")
+            .spawn()
+            .unwrap();
+        // The directory the other process made, which it leaves behind.
+        let dir = std::env::temp_dir().join(format!("cf-ts-test-{}-quit", quitting.id()));
+        assert_eq!(quitting.wait().unwrap().code(), Some(130));
+        assert!(dir.join("started").exists());
+        std::thread::sleep(Duration::from_millis(2500));
+        let written = dir.join("config-written").exists();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!written);
+    }
+
+    /// Runs the install script over a `cf-ts` that is running, with the
+    /// downloads replaced by a release made here. `setup` is run before it
+    /// and can break things. Returns whether it succeeded and the files in
+    /// the install directory afterwards.
+    #[cfg(windows)]
+    fn install(name: &str, binary: &[u8], setup: &str) -> (bool, BTreeMap<String, Vec<u8>>) {
+        const MOCK: &str = r#"
+            function Invoke-WebRequest($Uri, $OutFile, [switch]$UseBasicParsing, $TimeoutSec) {
+                $zip = "$env:FAKE_RELEASE\release.zip"
+                if ($Uri -like '*.zip') {
+                    $name = [IO.Path]::GetFileNameWithoutExtension($Uri)
+                    New-Item -ItemType Directory "$env:FAKE_RELEASE\$name" | Out-Null
+                    Copy-Item "$env:FAKE_RELEASE\new" "$env:FAKE_RELEASE\$name\cf-ts.exe"
+                    Compress-Archive "$env:FAKE_RELEASE\$name" $zip
+                    Copy-Item $zip $OutFile
+                    "$((Get-FileHash $zip).Hash)  $name.zip" | Set-Content "$env:FAKE_RELEASE\sums"
+                } else { Copy-Item "$env:FAKE_RELEASE\sums" $OutFile }
+            }
+        "#;
+        let home = std::env::temp_dir().join(format!("cf-ts-test-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let dir = home.join("bin [1]");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(home.join("new"), binary).unwrap();
+        let exe = dir.join("cf-ts.exe");
+        std::fs::copy(fake_cf(), &exe).unwrap();
+        let mut running = Command::new(&exe)
+            .args(["curl", "/v3/hang"])
+            .spawn()
+            .unwrap();
+
+        let script = format!("{MOCK}\n{setup}\n{}", include_str!("../install.ps1"));
+        let out = installer("v9.9.9", &dir)
+            .env("CF_TS_INSTALL_SCRIPT", script)
+            .env("CF_TS_SKIP_ATTESTATION", "1")
+            .env("FAKE_RELEASE", &home)
+            .output()
+            .unwrap();
+        println!("{name}: {}", combined_output(&out));
+        let files = std::fs::read_dir(&dir).unwrap().map(|file| {
+            let file = file.unwrap();
+            let name = file.file_name().into_string().unwrap();
+            (name, std::fs::read(file.path()).unwrap())
+        });
+        let files = files.collect();
+        running.kill().unwrap();
+        running.wait().unwrap();
+        let _ = std::fs::remove_dir_all(&home);
+        (out.status.success(), files)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn install_script_replaces_cf_ts_or_leaves_it_alone() {
+        let home = TempCfHome::new("install");
+        let old = std::fs::read(fake_cf()).unwrap();
+        drop(home); // not needed here, other tests can go on meanwhile
+                    // Still runs with something behind its end, but is another file.
+        let new = [&old[..], b"new"].concat();
+        let only_old = BTreeMap::from([("cf-ts.exe".to_string(), old.clone())]);
+        // What a disk error between the two renames would do.
+        let fail_to_move_in = r#"function Move-Item($LiteralPath, $Destination, [switch]$Force) {
+            if ($LiteralPath -like '*.new.exe') { throw 'disk error' }
+            Microsoft.PowerShell.Management\Move-Item @PSBoundParameters
+        }"#;
+        std::thread::scope(|scope| {
+            let good = scope.spawn(|| install("good", &new, ""));
+            let broken = scope.spawn(|| install("broken", &old[..old.len() / 2], ""));
+            let moving = scope.spawn(|| install("moving", &new, fail_to_move_in));
+
+            let both = BTreeMap::from([
+                ("cf-ts.exe".to_string(), new.clone()),
+                ("cf-ts.exe.old".to_string(), old.clone()),
+            ]);
+            assert!(good.join().unwrap() == (true, both));
+            assert!(broken.join().unwrap() == (false, only_old.clone()));
+            assert!(moving.join().unwrap() == (false, only_old.clone()));
+        });
+    }
+
+    /// The same on Unix, with a `curl` that serves a release made here.
+    #[cfg(unix)]
+    #[test]
+    fn install_script_installs_only_what_matches_the_checksum() {
+        let home = TempCfHome::new("install");
+        let release = r#"#!/bin/sh
+for out; do case "$out" in https:*) url=$out ;; esac; done
+cd "$CF_HOME"
+case "$url" in
+*.tar.gz)
+	name=$(basename "$url" .tar.gz)
+	mkdir -p "$name" && cp new "$name/cf-ts"
+	tar -czf "$name.tar.gz" "$name"
+	{ sha256sum "$name.tar.gz" 2>/dev/null || shasum -a 256 "$name.tar.gz"; } >sums
+	[ -z "$BAD_SUM" ] || echo "0000  $name.tar.gz" >sums
+	cp "$name.tar.gz" "$out" ;;
+*) cp sums "$out" ;;
+esac
+"#;
+        use std::os::unix::fs::PermissionsExt;
+        let curl = home.dir.join("curl");
+        std::fs::write(&curl, release).unwrap();
+        std::fs::set_permissions(&curl, PermissionsExt::from_mode(0o755)).unwrap();
+        std::fs::write(home.dir.join("new"), "#!/bin/sh\necho cf-ts 9.9.9\n").unwrap();
+        let bin = home.dir.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("cf-ts"), "old").unwrap();
+        let path = format!(
+            "{}:{}",
+            home.dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let install = |bad_sum: &str| {
+            let out = installer("v9.9.9", &bin)
+                .env("PATH", &path)
+                .env("BAD_SUM", bad_sum)
+                .env("CF_TS_SKIP_ATTESTATION", "1")
+                .output()
+                .unwrap();
+            println!("{}", combined_output(&out));
+            let installed = std::fs::read_to_string(bin.join("cf-ts")).unwrap();
+            (out.status.success(), installed)
+        };
+        assert_eq!(install("1"), (false, "old".to_string()));
+        let (ok, installed) = install("");
+        assert!(ok && installed.contains("9.9.9"), "{installed}");
     }
 }
